@@ -618,6 +618,351 @@ def ensure_no_ad(sb, renew_selector=None) -> bool:
     return not is_ad_vignette(sb)
 
 
+# ---------- 遮挡浮层清理 (隐私同意浮窗 / 底部 Google 广告锚定条) ----------
+# 续期弹窗内有两类固定遮挡:
+#   1) 左下角 "How your data is used" 隐私同意小卡片, 盖住 Turnstile 的 "Verify you are human" 复选框;
+#   2) 贴在视口底部的 Google AdSense 锚定广告条 (带 v 折叠柄), 盖住 "Renew for X days" 提交按钮下半部。
+# 只处理这两类浮层; 绝不隐藏/移除续期弹窗 (含 "Renew your Free plan" 文本的容器) 与
+# challenges.cloudflare.com / .cf-turnstile / cf-turnstile-response 等 Turnstile 元素。
+
+_OVERLAY_LIB_JS = r"""
+var __bhvw = window.innerWidth, __bhvh = window.innerHeight;
+var __BH_PROTECTED_TEXT = 'Renew your Free plan';
+function __bhVis(el) {
+    if (!el || el.nodeType !== 1) return false;
+    try {
+        var cs = window.getComputedStyle(el);
+        if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0) return false;
+        var r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+    } catch (e) { return false; }
+}
+function __bhTurnstileInside(el) {
+    try {
+        if (el.closest && el.closest('.cf-turnstile, [id*="cf-chl"], [class*="turnstile"]')) return true;
+        if (el.querySelector && el.querySelector('iframe[src*="challenges.cloudflare.com"], .cf-turnstile, input[name="cf-turnstile-response"]')) return true;
+    } catch (e) {}
+    return false;
+}
+function __bhProtected(el) {
+    // 只按元素自身子树判断: 含 "Renew your Free plan" 的续期弹窗, 或含 Turnstile iframe/输入框, 一律不碰
+    if (!el) return true;
+    try { if ((el.innerText || '').indexOf(__BH_PROTECTED_TEXT) >= 0) return true; } catch (e) {}
+    return __bhTurnstileInside(el);
+}
+function __bhCollectAll() {
+    var out = [];
+    if (!document.body) return out;
+    var nodes = document.body.querySelectorAll('*');
+    for (var i = 0; i < nodes.length; i++) {
+        out.push(nodes[i]);
+        try {
+            if (nodes[i].shadowRoot) {
+                var sn = nodes[i].shadowRoot.querySelectorAll('*');
+                for (var j = 0; j < sn.length; j++) out.push(sn[j]);
+            }
+        } catch (e) {}
+    }
+    return out;
+}
+function __bhFindCloseIn(card) {
+    if (!__bhVis(card)) return null;
+    var cr = card.getBoundingClientRect();
+    var nodes = card.querySelectorAll('button, a, [role="button"], [aria-label], [title], span, div, svg');
+    var cands = [];
+    for (var i = 0; i < nodes.length; i++) {
+        var e = nodes[i];
+        if (!__bhVis(e)) continue;
+        var tag = e.tagName, role = e.getAttribute('role') || '';
+        var clickable = (tag === 'BUTTON' || tag === 'A' || role === 'button' || e.hasAttribute('aria-label') || e.hasAttribute('title'));
+        if (!clickable) continue;
+        var er = e.getBoundingClientRect();
+        var aria = ((e.getAttribute('aria-label') || '') + ' ' + (e.getAttribute('title') || '')).toLowerCase();
+        var txt = (e.textContent || '').trim();
+        var looksClose = /close|dismiss|hide|关闭/.test(aria) || txt === '×' || txt === '✕' || txt === '✖' || txt === 'X' || txt === 'x';
+        var relx = (er.left + er.width / 2 - cr.left) / Math.max(cr.width, 1);
+        var rely = (er.top + er.height / 2 - cr.top) / Math.max(cr.height, 1);
+        var topRightBtn = (tag === 'BUTTON' || role === 'button') && relx > 0.55 && rely < 0.45 && er.width <= 70 && er.height <= 70;
+        if (!looksClose && !topRightBtn) continue;
+        if (__bhProtected(e)) continue;
+        var score = (looksClose ? 0 : 2) + (topRightBtn ? 0 : 1) + (tag === 'BUTTON' ? 0 : 0.5);
+        cands.push({el: e, score: score, area: er.width * er.height, tag: tag, aria: aria.trim().slice(0, 40), txt: txt.slice(0, 20), relx: Math.round(relx * 100) / 100, rely: Math.round(rely * 100) / 100});
+    }
+    if (!cands.length) return null;
+    cands.sort(function (a, b) { return a.score - b.score || a.area - b.area; });
+    return cands[0];
+}
+function __bhPickPrivacyCard(textEl) {
+    var cur = textEl, best = textEl;
+    for (var d = 0; d < 14 && cur; d++) {
+        if (__bhProtected(cur)) break;
+        var r = cur.getBoundingClientRect();
+        if (r.width > __bhvw * 0.72 || r.height > __bhvh * 0.72) break;
+        if (r.width >= 80 && r.height >= 30) best = cur;
+        var cs = window.getComputedStyle(cur);
+        if ((cs.position === 'fixed' || cs.position === 'absolute') && __bhFindCloseIn(cur)) break;
+        cur = cur.parentElement;
+    }
+    return best;
+}
+function __bhFindPrivacyTextEls() {
+    var phrase = 'How your data is used';
+    var els = __bhCollectAll();
+    var out = [];
+    for (var i = 0; i < els.length; i++) {
+        var el = els[i];
+        if (el === document.body || el === document.documentElement) continue;
+        if (!__bhVis(el)) continue;
+        var t = '';
+        try { t = el.innerText || el.textContent || ''; } catch (e) {}
+        if (t.indexOf(phrase) < 0) continue;
+        if (__bhProtected(el)) continue;
+        var r = el.getBoundingClientRect();
+        if (r.width >= __bhvw * 0.9 && r.height >= __bhvh * 0.9) continue;
+        out.push({el: el, area: r.width * r.height});
+    }
+    out.sort(function (a, b) { return a.area - b.area; });
+    return out;
+}
+function __bhIsBottomAnchor(el) {
+    if (!el || el.nodeType !== 1 || !__bhVis(el)) return false;
+    if (__bhProtected(el)) return false;
+    var r = el.getBoundingClientRect();
+    if (r.width <= __bhvw * 0.5) return false;
+    if (r.height < 25 || r.height > __bhvh * 0.5) return false;
+    if (__bhvh - r.bottom > 6) return false;
+    var cs = window.getComputedStyle(el);
+    var cls = (typeof el.className === 'string') ? el.className : (el.getAttribute('class') || '');
+    var id = el.id || '';
+    var tag = el.tagName;
+    var styleAttr = el.getAttribute('style') || '';
+    var anchorAttr = el.getAttribute('data-anchor-status') || '';
+    var lower = (id + ' ' + cls + ' ' + anchorAttr + ' ' + styleAttr).toLowerCase();
+    var isFixed = cs.position === 'fixed';
+    var explicitIns = (tag === 'INS') && /adsbygoogle/i.test(cls) && (anchorAttr === 'displayed' || el.getAttribute('data-anchor-shown') === 'true' || lower.indexOf('bottom') >= 0);
+    if (!(isFixed || explicitIns)) return false;
+    var sig = '';
+    try { sig = ((el.innerHTML || '').slice(0, 4000)).toLowerCase(); } catch (e) {}
+    var looksGoogle = /adsbygoogle|pagead|googlesyndication|aswift|grippy/.test(lower + ' ' + sig);
+    var knownAnchor = /anchor|grippy|google-anno|google_ads|google-ads/.test(lower);
+    return explicitIns || looksGoogle || knownAnchor;
+}
+function __bhFindBottomAnchors() {
+    var els = __bhCollectAll();
+    var found = [];
+    for (var i = 0; i < els.length; i++) {
+        if (__bhIsBottomAnchor(els[i])) found.push(els[i]);
+    }
+    var out = [];
+    for (var j = 0; j < found.length; j++) {
+        var nested = false;
+        for (var k = 0; k < found.length; k++) {
+            if (j !== k && found[k] !== found[j] && found[k].contains(found[j])) { nested = true; break; }
+        }
+        if (!nested) out.push(found[j]);
+    }
+    return out;
+}
+"""
+
+_PRIVACY_CLOSE_BODY_JS = r"""
+var __textEls = __bhFindPrivacyTextEls();
+var __out = {found: false, clicked: false};
+if (!__textEls.length) return JSON.stringify(__out);
+__out.found = true;
+var __card = __bhPickPrivacyCard(__textEls[0].el);
+if (!__card) return JSON.stringify(__out);
+var __cr = __card.getBoundingClientRect();
+__out.card = {w: Math.round(__cr.width), h: Math.round(__cr.height), x: Math.round(__cr.left), y: Math.round(__cr.top)};
+try { __card.setAttribute('data-bh-overlay', 'privacy'); } catch (e) {}
+var __cb = __bhFindCloseIn(__card);
+if (__cb) {
+    __out.close = {tag: __cb.tag, aria: __cb.aria, txt: __cb.txt, relx: __cb.relx, rely: __cb.rely};
+    try {
+        if (typeof __cb.el.click === 'function') __cb.el.click();
+        else __cb.el.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true, view: window}));
+        __out.clicked = true;
+    } catch (e) { __out.clickError = String(e).slice(0, 80); }
+}
+return JSON.stringify(__out);
+"""
+
+_PRIVACY_HIDE_BODY_JS = r"""
+var __cards = [];
+function __addCard(c) { if (c && __cards.indexOf(c) < 0 && __bhVis(c) && !__bhProtected(c)) __cards.push(c); }
+try {
+    var __tagged = document.querySelectorAll('[data-bh-overlay="privacy"]');
+    for (var __i = 0; __i < __tagged.length; __i++) __addCard(__tagged[__i]);
+} catch (e) {}
+var __textEls2 = __bhFindPrivacyTextEls();
+if (__textEls2.length) __addCard(__bhPickPrivacyCard(__textEls2[0].el));
+var __hidden = 0;
+for (var __j = 0; __j < __cards.length; __j++) {
+    try {
+        __cards[__j].style.setProperty('display', 'none', 'important');
+        __cards[__j].style.setProperty('pointer-events', 'none', 'important');
+        __hidden++;
+    } catch (e) {}
+}
+var __remaining = __bhFindPrivacyTextEls().length;
+return JSON.stringify({hidden: __hidden, remaining: __remaining});
+"""
+
+_AD_ANCHOR_COLLAPSE_BODY_JS = r"""
+var __anchors = __bhFindBottomAnchors();
+var __out = {found: false, count: 0, clicked: false, how: ''};
+if (!__anchors.length) return JSON.stringify(__out);
+__out.found = true;
+__out.count = __anchors.length;
+var __det = [];
+for (var __i = 0; __i < __anchors.length; __i++) {
+    var __a = __anchors[__i];
+    var __ar = __a.getBoundingClientRect();
+    __det.push({tag: __a.tagName, id: (__a.id || '').slice(0, 40), cls: (typeof __a.className === 'string' ? __a.className : '').slice(0, 60), w: Math.round(__ar.width), h: Math.round(__ar.height)});
+    if (__out.clicked) continue;
+    var __btn = null;
+    try {
+        var __gs = __a.querySelectorAll('.grippy-host, [class*="grippy"]');
+        for (var __j = 0; __j < __gs.length; __j++) { if (__bhVis(__gs[__j]) && !__bhProtected(__gs[__j])) { __btn = __gs[__j]; break; } }
+    } catch (e) {}
+    if (!__btn) {
+        try {
+            var __gg = document.querySelectorAll('.grippy-host, [class*="grippy"]');
+            for (var __g = 0; __g < __gg.length; __g++) {
+                if (!__bhVis(__gg[__g]) || __bhProtected(__gg[__g])) continue;
+                var __gr = __gg[__g].getBoundingClientRect();
+                if (__gr.top > __bhvh * 0.45) { __btn = __gg[__g]; break; }
+            }
+        } catch (e) {}
+    }
+    if (!__btn) {
+        try {
+            var __btns = __a.querySelectorAll('button, [role="button"], [aria-label]');
+            for (var __b = 0; __b < __btns.length; __b++) {
+                if (!__bhVis(__btns[__b]) || __bhProtected(__btns[__b])) continue;
+                var __t = ((__btns[__b].getAttribute('aria-label') || '') + ' ' + (__btns[__b].getAttribute('title') || '') + ' ' + (__btns[__b].textContent || '')).toLowerCase();
+                if (/close|hide|collapse|dismiss|收起|关闭/.test(__t)) { __btn = __btns[__b]; break; }
+            }
+        } catch (e) {}
+    }
+    if (__btn) {
+        try {
+            var __bc = (typeof __btn.className === 'string') ? __btn.className : '';
+            if (typeof __btn.click === 'function') __btn.click();
+            else __btn.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true, view: window}));
+            __out.clicked = true;
+            __out.how = (__bc ? __bc.slice(0, 40) : __btn.tagName);
+        } catch (e) { __out.clickError = String(e).slice(0, 80); }
+    }
+}
+__out.details = __det;
+return JSON.stringify(__out);
+"""
+
+_AD_ANCHOR_HIDE_BODY_JS = r"""
+var __anchors = __bhFindBottomAnchors();
+var __hidden = 0;
+var __det = [];
+for (var __i = 0; __i < __anchors.length; __i++) {
+    var __a = __anchors[__i];
+    try {
+        var __r = __a.getBoundingClientRect();
+        __det.push({tag: __a.tagName, w: Math.round(__r.width), h: Math.round(__r.height)});
+        __a.style.setProperty('display', 'none', 'important');
+        __a.style.setProperty('pointer-events', 'none', 'important');
+        __hidden++;
+    } catch (e) {}
+}
+try {
+    var __gg = document.querySelectorAll('.grippy-host, [class*="grippy"]');
+    for (var __g = 0; __g < __gg.length; __g++) {
+        var __ge = __gg[__g];
+        if (!__bhVis(__ge) || __bhProtected(__ge)) continue;
+        var __gr = __ge.getBoundingClientRect();
+        if (__gr.top <= __bhvh * 0.45) continue;
+        __ge.style.setProperty('display', 'none', 'important');
+        __ge.style.setProperty('pointer-events', 'none', 'important');
+        __hidden++;
+    }
+} catch (e) {}
+var __remaining = __bhFindBottomAnchors().length;
+return JSON.stringify({hidden: __hidden, remaining: __remaining, details: __det});
+"""
+
+
+def _overlay_js_json(sb, body_js):
+    """执行遮挡层清理 JS, 返回解析后的 JSON 字典; 失败返回 {}。"""
+    try:
+        raw = js(sb, _OVERLAY_LIB_JS + "\n" + body_js, None)
+    except Exception:
+        return {}
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        try:
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+    return {}
+
+
+def dismiss_blocking_overlays(sb, tag="") -> dict:
+    """关掉/隐藏遮挡续期弹窗的两类浮层: 隐私同意浮窗与底部 Google 广告锚定条。
+    安全约束: 绝不触碰含 "Renew your Free plan" 的续期弹窗, 也不碰任何 Turnstile 元素。"""
+    prefix = f"[{tag}] " if tag else ""
+    res = {"privacy_found": False, "privacy_closed": False, "privacy_hidden": False,
+           "ad_found": 0, "ad_collapsed": False, "ad_hidden": 0}
+    try:
+        # 1) "How your data is used" 隐私弹窗: 先点关闭按钮; 还可见就隐藏其卡片容器
+        info = _overlay_js_json(sb, _PRIVACY_CLOSE_BODY_JS)
+        if info.get("found"):
+            res["privacy_found"] = True
+            card = info.get("card") or {}
+            if info.get("clicked"):
+                print(f"🧹 {prefix}检测到隐私弹窗 'How your data is used' ({card.get('w')}x{card.get('h')}), 已点击关闭按钮")
+                time.sleep(0.8)
+            else:
+                print(f"🧹 {prefix}检测到隐私弹窗 'How your data is used' ({card.get('w')}x{card.get('h')}), 未找到关闭按钮")
+            hide = _overlay_js_json(sb, _PRIVACY_HIDE_BODY_JS)
+            if hide.get("hidden"):
+                res["privacy_hidden"] = True
+                print(f"🧹 {prefix}隐私弹窗仍可见, 已隐藏其卡片容器 ({hide.get('hidden')} 个, display:none + pointer-events:none)")
+            elif hide.get("remaining"):
+                print(f"⚠️ {prefix}隐私弹窗仍未能关闭/隐藏")
+            elif info.get("clicked"):
+                res["privacy_closed"] = True
+                print(f"✅ {prefix}隐私弹窗已关闭")
+            else:
+                res["privacy_closed"] = True
+    except Exception as e:
+        print(f"⚠️ {prefix}清理隐私弹窗异常: {type(e).__name__}")
+    try:
+        # 2) 底部 Google 广告锚定条: 先点 grippy 折叠柄; 还贴着底就隐藏容器
+        ad = _overlay_js_json(sb, _AD_ANCHOR_COLLAPSE_BODY_JS)
+        if ad.get("found"):
+            res["ad_found"] = int(ad.get("count") or 0)
+            if ad.get("clicked"):
+                res["ad_collapsed"] = True
+                print(f"🧹 {prefix}检测到 {ad.get('count', 0)} 个底部 Google 广告锚定条, 已点击折叠按钮 ({ad.get('how', '')})")
+                time.sleep(0.8)
+            else:
+                print(f"🧹 {prefix}检测到 {ad.get('count', 0)} 个底部 Google 广告锚定条, 未见折叠按钮")
+            adhide = _overlay_js_json(sb, _AD_ANCHOR_HIDE_BODY_JS)
+            if adhide.get("hidden"):
+                res["ad_hidden"] = int(adhide.get("hidden") or 0)
+                print(f"🧹 {prefix}底部广告条仍遮挡, 已隐藏 {adhide.get('hidden')} 个容器 (display:none + pointer-events:none)")
+            elif adhide.get("remaining"):
+                print(f"⚠️ {prefix}底部广告条仍未能隐藏")
+            elif ad.get("clicked"):
+                print(f"✅ {prefix}底部广告条已折叠")
+    except Exception as e:
+        print(f"⚠️ {prefix}清理底部广告条异常: {type(e).__name__}")
+    if not res["privacy_found"] and not res["ad_found"]:
+        print(f"✅ {prefix}未发现遮挡浮层 (隐私弹窗/底部广告条)")
+    return res
+
+
 # ---------- Cookie 缓存登录 ----------
 # 登录成功后把 bot-hosting.net 的 Cookie 存到 COOKIE_FILE (默认 .cookie_cache/cookies.json),
 # 下次运行先带着缓存 Cookie 直接打开账单页, 有效就跳过登录页和第 1 道 Turnstile;
@@ -985,6 +1330,7 @@ def solve_turnstile(sb, timeout=120, tag="Turnstile", first_wait=FIRST_WAIT,
             apply_timezone(sb)  # 时区覆盖可能在点击/重连后丢失, 每轮重设
             if is_ad_vignette(sb):   # 广告弹窗盖住验证框时先关掉
                 ensure_no_ad(sb)
+            dismiss_blocking_overlays(sb, tag=f"{tag}第{clicks}轮")   # 每轮都清掉挡住复选框的隐私浮窗/底部广告条
             st = js(sb, TURNSTILE_STATE_JS, {}) or {}
             print(f"🔎 第 {clicks} 轮状态: present={st.get('present')} iframe={st.get('iframe')} "
                   f"wrap={st.get('wrapRect')} box={st.get('box')} token={st.get('token')} "
@@ -1077,7 +1423,7 @@ def get_expiry_from_dom(sb) -> str:
             pass
     return None
 
-SCRIPT_VERSION = "2026-12-28-cookie-cache-v1"
+SCRIPT_VERSION = "2026-12-28-cookie-cache-v2"
 
 
 # 主流程
@@ -1212,6 +1558,9 @@ def main():
         # 登录成功立即保存最新 Cookie: 后面就算冷却 / 续期失败, 下次也能直接复用
         save_cookie_cache_safe(sb)
 
+        # 刚进入账单页: 清掉可能挡住续期弹窗的隐私同意浮窗与底部广告条
+        dismiss_blocking_overlays(sb, tag="账单页")
+
         # 提取当前到期日期
         sb.sleep(3)
         try:
@@ -1264,6 +1613,7 @@ def main():
 
             # 点击后偶尔盖着 Google 广告弹窗: 检测到就点它的 Close 关闭, 没有就跳过
             ensure_no_ad(sb, outer_renew_selector)
+            dismiss_blocking_overlays(sb, tag="续期弹窗打开后")
 
             # 有时会先弹出 "Ads keep the free plan free" 提示框, 需先点
             # "Continue with the free plan" 才能进入续期弹窗 (有时不弹, 直接进弹窗)
@@ -1292,6 +1642,7 @@ def main():
 
             # 点 "Continue with the free plan" 后也可能再弹广告, 处理 Turnstile 前再确认一次
             ensure_no_ad(sb)
+            dismiss_blocking_overlays(sb, tag="Turnstile前")
 
             # 处理弹窗中的 Turnstile —— 与登录界面同一套 solve_turnstile 逻辑
             turnstile_passed = True  # 未检测到 Turnstile 时视为无需验证
@@ -1319,6 +1670,9 @@ def main():
             print("⏳ 等待续期按钮可用并点击...")
             time.sleep(5) 
 
+            # 提交前再清一次遮挡 (底部广告条常盖住 "Renew for X days" 按钮下半部)
+            dismiss_blocking_overlays(sb, tag="续期提交前")
+
             modal_button_clicked = False
             try:
                 selector = 'div[role="dialog"] button.btn-primary' 
@@ -1327,6 +1681,14 @@ def main():
                 print("✅ 已点击续期按钮")
             except Exception as e:
                 print(f"续期按钮点击失败: {e}")
+                # 遮挡导致 WebDriver 点击被拦截时, 兜底用 JS 点弹窗里的主按钮
+                try:
+                    clicked = js(sb, "var b = document.querySelector('div[role=\"dialog\"] button.btn-primary'); if (!b) return false; b.click(); return true;", False)
+                    if clicked:
+                        modal_button_clicked = True
+                        print("✅ 已通过 JS 兜底点击续期按钮")
+                except Exception as e2:
+                    print(f"JS 兜底点击续期按钮失败: {e2}")
 
             sb.sleep(5)
             sb.refresh()
