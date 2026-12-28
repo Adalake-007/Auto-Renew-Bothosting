@@ -652,8 +652,10 @@ function __bhProtected(el) {
 }
 function __bhCollectAll() {
     var out = [];
-    if (!document.body) return out;
-    var nodes = document.body.querySelectorAll('*');
+    var root = document.documentElement || document.body;
+    if (!root) return out;
+    // 从 documentElement 开始扫描: AdSense 锚定条有时挂在 <html> 下而不是 <body> 内
+    var nodes = root.querySelectorAll('*');
     for (var i = 0; i < nodes.length; i++) {
         out.push(nodes[i]);
         try {
@@ -752,6 +754,30 @@ function __bhFindBottomAnchors() {
     var found = [];
     for (var i = 0; i < els.length; i++) {
         if (__bhIsBottomAnchor(els[i])) found.push(els[i]);
+    }
+    // 兜底: 不依赖广告特征 —— 任何贴底、宽度过半、高度不到半屏,
+    // 并且实际压住续期弹窗主按钮的可见非保护元素, 都算底部遮挡容器
+    var __btn = null;
+    try {
+        var __btns = document.querySelectorAll('[role="dialog"] button.btn-primary, dialog button.btn-primary');
+        for (var __bi = 0; __bi < __btns.length; __bi++) {
+            if (__bhVis(__btns[__bi]) && !__bhProtected(__btns[__bi])) { __btn = __btns[__bi]; break; }
+        }
+    } catch (e) {}
+    if (__btn) {
+        var __br = __btn.getBoundingClientRect();
+        for (var __j = 0; __j < els.length; __j++) {
+            var __e = els[__j];
+            if (!__bhVis(__e) || __bhProtected(__e)) continue;
+            if (found.indexOf(__e) >= 0) continue;
+            if (__e === __btn || __e.contains(__btn) || __btn.contains(__e)) continue;
+            var __r = __e.getBoundingClientRect();
+            if (__r.width <= __bhvw * 0.5) continue;
+            if (__r.height < 25 || __r.height > __bhvh * 0.5) continue;
+            if (__r.bottom < __bhvh - 6) continue;
+            var __overlap = !(__r.right <= __br.left || __r.left >= __br.right || __r.bottom <= __br.top || __r.top >= __br.bottom);
+            if (__overlap) found.push(__e);
+        }
     }
     var out = [];
     for (var j = 0; j < found.length; j++) {
@@ -1674,21 +1700,37 @@ def main():
             dismiss_blocking_overlays(sb, tag="续期提交前")
 
             modal_button_clicked = False
+            selector = 'div[role="dialog"] button.btn-primary' 
+            # 优先用 JS 直接触发弹窗主按钮的 click: 即使底部广告/折叠柄残留,
+            # 坐标点击会点到广告的折叠柄而不是按钮, JS 点击不受影响
             try:
-                selector = 'div[role="dialog"] button.btn-primary' 
-                sb.click(selector, timeout=8)
-                modal_button_clicked = True
-                print("✅ 已点击续期按钮")
+                js_click = js(sb, """
+                    var btns = document.querySelectorAll('div[role=\"dialog\"] button.btn-primary');
+                    for (var i = 0; i < btns.length; i++) {
+                        var b = btns[i];
+                        var r = b.getBoundingClientRect();
+                        if (r.width <= 0 || r.height <= 0) continue;
+                        if (b.disabled || b.getAttribute('aria-disabled') === 'true') return 'disabled';
+                        b.click();
+                        return 'clicked';
+                    }
+                    return 'not_found';
+                """, "", None)
+                print(f"🖱️ JS 触发续期按钮结果: {js_click}")
+                if js_click == "clicked":
+                    modal_button_clicked = True
+                    print("✅ 已点击续期按钮 (JS 直接触发)")
+                elif js_click == "disabled":
+                    print("⏳ 续期按钮仍是禁用状态, 尝试 WebDriver 点击...")
             except Exception as e:
-                print(f"续期按钮点击失败: {e}")
-                # 遮挡导致 WebDriver 点击被拦截时, 兜底用 JS 点弹窗里的主按钮
+                print(f"⚠️ JS 触发续期按钮异常: {e}")
+            if not modal_button_clicked:
                 try:
-                    clicked = js(sb, "var b = document.querySelector('div[role=\"dialog\"] button.btn-primary'); if (!b) return false; b.click(); return true;", False)
-                    if clicked:
-                        modal_button_clicked = True
-                        print("✅ 已通过 JS 兜底点击续期按钮")
-                except Exception as e2:
-                    print(f"JS 兜底点击续期按钮失败: {e2}")
+                    sb.click(selector, timeout=8)
+                    modal_button_clicked = True
+                    print("✅ 已点击续期按钮")
+                except Exception as e:
+                    print(f"续期按钮点击失败: {e}")
 
             sb.sleep(5)
             sb.refresh()
