@@ -34,6 +34,14 @@ jobs:
         run: |
           pwsh -NoProfile -ExecutionPolicy Bypass -File ./setup_proxy.ps1
 
+      - name: 🍪 恢复 Cookie 缓存
+        uses: actions/cache/restore@v4
+        with:
+          path: .cookie_cache
+          key: bot-hosting-cookies-${{ github.run_id }}
+          restore-keys: |
+            bot-hosting-cookies-
+
       - name: 🚀 运行续期脚本
         env:
           EMAIL: ${{ secrets.EMAIL }}
@@ -44,6 +52,14 @@ jobs:
           PYTHONIOENCODING: "utf-8"
         run: |
           python app.py
+
+      - name: 🍪 保存 Cookie 缓存
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .cookie_cache
+          key: bot-hosting-cookies-${{ github.run_id }}
 
       - name: 📤 上传 Turnstile 调试截图
         if: always()
